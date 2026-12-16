@@ -2,9 +2,15 @@
 
 中文 | [English](README.en.md)
 
-本仓库是 [wingoo/codex-plugin-dsh](https://github.com/wingoo/codex-plugin-dsh) 的 fork，基于上游 `79fe750`。当前版本 `0.1.0-local.5`，适配 DeepSeek Harness `0.2.2-alpha.2`，并重点修复 Codex App Server 路由下的长回合、可见文本和连接恢复问题。
+本仓库是 [wingoo/codex-plugin-dsh](https://github.com/wingoo/codex-plugin-dsh) 的 fork，基于上游 `79fe750`。当前版本 `0.1.0-local.6`，适配 DeepSeek Harness `0.2.2-alpha.2`，并重点修复 Codex App Server 路由下的长回合、可见文本和连接恢复问题。
 
-## 本版本改动
+## 本分支包含的改动
+
+### 0.1.0-local.6 提示词回退
+
+- `0.1.0-local.5` 曾将 DSH system prompt 提升为 Codex `baseInstructions`；多次 compaction 后，模型可能把 Codex 原生只读 sandbox 误判成整个 Harness 会话只读。
+- `0.1.0-local.6` 恢复 Codex 默认 base prompt；DSH system prompt 仍作为 system-role 消息保留在普通历史中。只有显式 `options.system` 才会覆盖 `baseInstructions`。
+- 旧 Codex 线程已经固化的 `baseInstructions` 不会自动改写；验证这次回退需要新开 thread/会话。
 
 ### DSH 0.2.2 适配
 
@@ -12,9 +18,8 @@
 - 适配 DSH 0.2.2 的 provider API、类型和工具命名；`mcp__` 前缀映射为 `srv__`。
 - 支持通过 `remoteCwd` 指定 App Server 执行环境中的工作目录。
 
-### 提示词与输出
+### 输出映射
 
-- DSH system prompt 会被提升为 Codex `baseInstructions`，并从普通历史中移除。Codex 不再同时使用默认 base prompt 和 DSH system prompt 两套指令。
 - `commentary`、`partial_answer`、`final_answer` 都映射为 DSH 可见的 `text` 输出；修复了 `commentary` 被误放进 reasoning/thinking 块，以及 `partial_answer` 触发未知 phase 的问题。
 
 ### 长回合、关闭与恢复
@@ -43,7 +48,7 @@
 - 实测 Codex CLI/App Server：`0.177.4`
 - 单元测试：44 passed、3 live skipped；TypeScript typecheck 和 build 通过。
 - 新增测试覆盖 `prompt-resilience`、`close-race`、`watchdog` 和 DSH 0.2.2 本地适配。
-- 真实 App Server 验证覆盖：DSH base prompt 生效、commentary/最终回答显示为 text、DSH Playwright MCP 动态工具调用、turn 正常结束、工具步骤均有 replay state。
+- 真实 App Server 验证覆盖：`commentary`/最终回答显示为 text、DSH Playwright MCP 动态工具调用、turn 正常结束、工具步骤均有 replay state。Codex base prompt 恢复后的提示词选择由单元测试验证，实际新会话仍需复测。
 
 ## 已知限制
 

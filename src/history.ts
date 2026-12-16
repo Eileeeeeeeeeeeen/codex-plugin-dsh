@@ -40,38 +40,32 @@ export interface PreparedCodexHistory {
 
 /** DSH prompt material prepared for one Codex App Server thread. */
 export interface PreparedCodexPrompt {
-  /** DSH system prompt promoted to Codex base instructions. */
+  /** Explicit DSH system override for Codex base instructions, when present. */
   readonly baseInstructions?: string
-  /** DSH messages after system prompts are removed from ordinary history. */
+  /** DSH messages, including system-role messages, in ordinary history. */
   readonly messages: readonly RequestMessage[]
 }
 
 /**
- * Convert the DSH system prompt into Codex base instructions.
+ * Select base instructions for a Codex App Server thread.
  *
- * DSH currently supplies the system prompt as a system-role message rather than
- * `GenerateOptions.system`. Leaving it in ordinary history alongside Codex's
- * own base prompt gives the model two conflicting instruction sets. Promote it
- * to `baseInstructions` and keep it out of the imported message history.
+ * DSH normally supplies its system prompt as a system-role message rather than
+ * `GenerateOptions.system`. Keep that message in history so Codex's own base
+ * prompt remains active, as it was before 0.1.0-local.5. Promoting the DSH
+ * system text into `baseInstructions` replaced Codex's default prompt; after
+ * repeated compaction the model could then treat Codex's native read-only
+ * sandbox as the DSH session permission mode.
  */
 export function prepareCodexPrompt(
   explicitSystem: string | undefined,
   messages: readonly RequestMessage[],
 ): PreparedCodexPrompt {
-  const parts: string[] = []
-  if (explicitSystem !== undefined && explicitSystem.trim().length > 0) parts.push(explicitSystem)
-  for (const message of messages) {
-    if (message.role !== 'system') continue
-    for (const block of message.content) {
-      if (block.type === 'text' && block.text.trim().length > 0) parts.push(block.text)
-    }
-  }
-  const baseInstructions = parts.length > 0 ? parts.join('\n\n') : undefined
+  const baseInstructions = explicitSystem !== undefined && explicitSystem.trim().length > 0
+    ? explicitSystem
+    : undefined
   return {
     ...baseInstructions === undefined ? {} : { baseInstructions },
-    messages: messages.some(message => message.role === 'system')
-      ? messages.filter(message => message.role !== 'system')
-      : messages,
+    messages,
   }
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "codex-plugin-dsh",
-  "version": "0.1.0-local.5",
+  "version": "0.1.0-local.6",
   "description": "Codex App Server model provider plugin for DeepSeek Harness",
   "keywords": [
     "codex",

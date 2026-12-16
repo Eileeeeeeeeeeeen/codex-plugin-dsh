@@ -45,24 +45,20 @@ function adapterInternals(adapter: CodexAppServerAdapter) {
 }
 
 describe('Codex prompt and message mapping', () => {
-  it('promotes DSH system text to base instructions and removes it from history', () => {
+  it('keeps DSH system text in history so Codex base instructions remain active', () => {
+    const system = createSystemMessage('DSH system prompt')
     const user = createUserMessage({ content: [{ type: 'text', text: 'work' }], source: { kind: 'user' } })
-    const prompt = prepareCodexPrompt(undefined, [
-      createSystemMessage('DSH system prompt'),
-      user,
-    ] as RequestMessage[])
-    expect(prompt.baseInstructions).toBe('DSH system prompt')
-    expect(prompt.messages).toEqual([user])
+    const prompt = prepareCodexPrompt(undefined, [system, user] as RequestMessage[])
+    expect(prompt.baseInstructions).toBeUndefined()
+    expect(prompt.messages).toEqual([system, user])
   })
 
-  it('supports an explicit system prompt and multiple system messages', () => {
+  it('uses an explicit system prompt as base instructions without removing system messages', () => {
+    const system = createSystemMessage('message system')
     const user = createUserMessage({ content: [{ type: 'text', text: 'work' }], source: { kind: 'user' } })
-    const prompt = prepareCodexPrompt('explicit system', [
-      createSystemMessage('message system'),
-      user,
-    ] as RequestMessage[])
-    expect(prompt.baseInstructions).toBe('explicit system\n\nmessage system')
-    expect(prompt.messages).toEqual([user])
+    const prompt = prepareCodexPrompt('explicit system', [system, user] as RequestMessage[])
+    expect(prompt.baseInstructions).toBe('explicit system')
+    expect(prompt.messages).toEqual([system, user])
   })
 
   it('keeps ordinary prompts untouched when there is no system prompt', () => {

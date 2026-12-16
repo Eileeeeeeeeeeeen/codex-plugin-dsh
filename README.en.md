@@ -2,9 +2,15 @@
 
 [中文](README.md) | English
 
-This repository is a fork of [wingoo/codex-plugin-dsh](https://github.com/wingoo/codex-plugin-dsh), based on upstream `79fe750`. The current version is `0.1.0-local.5`. It adapts the plugin to DeepSeek Harness `0.2.2-alpha.2` and focuses on long-turn stability, visible text handling, and connection recovery for the Codex App Server route.
+This repository is a fork of [wingoo/codex-plugin-dsh](https://github.com/wingoo/codex-plugin-dsh), based on upstream `79fe750`. The current version is `0.1.0-local.6`. It adapts the plugin to DeepSeek Harness `0.2.2-alpha.2` and focuses on long-turn stability, visible text handling, and connection recovery for the Codex App Server route.
 
-## Changes in this version
+## Changes in this branch
+
+### 0.1.0-local.6 prompt revert
+
+- `0.1.0-local.5` promoted the DSH system prompt into Codex `baseInstructions`; after repeated compaction, the model could treat Codex's native read-only sandbox as the entire Harness session being read-only.
+- `0.1.0-local.6` restores Codex's default base prompt. The DSH system prompt remains in ordinary history as a system-role message. Only an explicit `options.system` overrides `baseInstructions`.
+- Existing Codex threads retain their already materialized `baseInstructions`; verifying this revert requires a new thread/Session.
 
 ### DSH 0.2.2 compatibility
 
@@ -12,9 +18,8 @@ This repository is a fork of [wingoo/codex-plugin-dsh](https://github.com/wingoo
 - Provider APIs, types, and tool naming are adapted to DSH 0.2.2; the `mcp__` prefix maps to `srv__`.
 - `remoteCwd` can be used to set the working directory inside the App Server execution environment.
 
-### Prompt and output handling
+### Output mapping
 
-- The DSH system prompt is promoted to Codex `baseInstructions` and removed from ordinary history. Codex no longer receives both its default base prompt and the DSH system prompt.
 - `commentary`, `partial_answer`, and `final_answer` all map to visible DSH `text` output. This fixes `commentary` being placed in reasoning/thinking blocks and `partial_answer` causing an unknown-phase failure.
 
 ### Long turns, shutdown, and recovery
@@ -43,7 +48,7 @@ This repository is a fork of [wingoo/codex-plugin-dsh](https://github.com/wingoo
 - Tested Codex CLI/App Server: `0.177.4`
 - Unit tests: 44 passed, 3 live skipped; TypeScript typecheck and build pass.
 - New tests cover `prompt-resilience`, `close-race`, `watchdog`, and local DSH 0.2.2 adaptation.
-- Real App Server verification covers DSH base-prompt propagation, visible commentary/final text, DSH Playwright MCP dynamic-tool calls, normal turn completion, and replay state on every assistant step.
+- Real App Server verification covers visible commentary/final text, DSH Playwright MCP dynamic-tool calls, normal turn completion, and replay state on every assistant step. Prompt selection after restoring the Codex base prompt is covered by unit tests; a real new Session still needs retesting.
 
 ## Known limitations
 
