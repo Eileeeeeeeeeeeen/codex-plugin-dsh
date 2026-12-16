@@ -1,5 +1,6 @@
 /** Owned Codex App Server process and JSONL connection. */
 
+import { Writable } from 'node:stream'
 import { JsonRpcLineTransport } from '@deepseek-ai/dsh-sdk-protocol'
 import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
 import { object, thrown } from './validation.ts'
@@ -66,9 +67,56 @@ class NotificationQueue implements AsyncIterable<AppServerNotification> {
   }
 }
 
+/**
+ * Writable adapter that drops frames once the connection begins closing.
+ * The core JsonRpcLineTransport writes late handler errors unconditionally; a
+ * rejected in-flight server request after stdin.end() must not crash the host.
+ */
+export class GuardedOutput extends Writable {
+  private discarding = false
+
+  constructor(private readonly target: Writable) {
+    super()
+    this.on('error', () => { this.discarding = true })
+    target.on('error', () => { this.discarding = true })
+  }
+
+  markClosed(): void {
+    this.discarding = true
+  }
+
+  override _write(
+    chunk: unknown,
+    encoding: BufferEncoding,
+    callback: (error?: Error | null) => void,
+  ): void {
+    if (this.discarding || this.target.writableEnded || this.target.destroyed) {
+      callback()
+      return
+    }
+    try {
+      if (typeof chunk === 'string') {
+        this.target.write(chunk, encoding, (error) => {
+          if (error !== null && error !== undefined) this.discarding = true
+          callback()
+        })
+      } else {
+        this.target.write(chunk as Uint8Array, (error) => {
+          if (error !== null && error !== undefined) this.discarding = true
+          callback()
+        })
+      }
+    } catch {
+      this.discarding = true
+      callback()
+    }
+  }
+}
+
 /** One initialized or initializing App Server child. */
 export class CodexAppServerConnection {
   private readonly transport: JsonRpcLineTransport
+  private readonly output: GuardedOutput
   private readonly queue = new NotificationQueue()
   private closing = false
 
@@ -80,7 +128,8 @@ export class CodexAppServerConnection {
     if (child.stdout === undefined || child.stdin === undefined) {
       throw new Error('codex-plugin-dsh: App Server subprocess requires piped stdin and stdout')
     }
-    this.transport = new JsonRpcLineTransport(child.stdout, child.stdin)
+    this.output = new GuardedOutput(child.stdin)
+    this.transport = new JsonRpcLineTransport(child.stdout, this.output)
     this.transport.onRequest(requestHandler)
     this.transport.onNotification((method, params) => {
       const notification = { method, params }
@@ -143,6 +192,7 @@ export class CodexAppServerConnection {
   async close(): Promise<void> {
     if (this.closing) return
     this.closing = true
+    this.output.markClosed()
     this.queue.end()
     this.transport.close()
     try {

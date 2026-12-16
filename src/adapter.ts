@@ -4,10 +4,10 @@ import { extname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import {
-  CallId,
   LlmAdapter,
   LlmError,
   ReasoningEffortId,
+  ToolCallId,
   type GenerateOptions,
   type LlmModelInfo,
   type LlmProviderInfo,
@@ -22,7 +22,7 @@ import {
   type AppServerConnectionObserver,
   type AppServerNotification,
 } from './app-server.ts'
-import { prepareCodexHistory, type CodexReplayState } from './history.ts'
+import { prepareCodexHistory, prepareCodexPrompt, type CodexReplayState } from './history.ts'
 import { attachmentDataUrl, generatedImageBlock } from './images.ts'
 import {
   codexDynamicToolCall,
@@ -51,10 +51,17 @@ const WINDOWS_EXECUTABLE_ENV = 'DSH_CODEX_APP_SERVER_EXECUTABLE'
 /** Resolved process and timeout configuration owned by the plugin deployment. */
 export interface AdapterConfig {
   readonly executable: string
+  readonly remoteCwd?: string
+  readonly contextWindow: number
+  readonly contextWindows: Record<string, number>
   readonly env: Record<string, string>
   readonly modelCacheMs: number
   readonly catalogTimeoutMs: number
   readonly turnTimeoutMs: number
+  readonly idleTimeoutMs: number
+  readonly requestTimeoutMs: number
+  readonly settleTimeoutMs: number
+  readonly allowReasoningLoss: boolean
   readonly disposeGraceMs: number
   readonly stderrMaxBytes: number
   readonly modelPageSize: number
@@ -72,10 +79,16 @@ interface CatalogModel {
   readonly inputModalities: readonly ModelModality[]
 }
 
+/** Codex assistant-message phase. */
+export type CodexMessagePhase = 'commentary' | 'partial_answer' | 'final_answer' | null
+
+/** DSH stream block type for one Codex message. */
+export type CodexMessageBlockType = 'text' | 'reasoning'
+
 interface ActiveBlock {
   readonly index: number
-  type: 'text' | 'reasoning'
-  phase: 'commentary' | 'final_answer' | null
+  type: CodexMessageBlockType
+  phase: CodexMessagePhase
   text: string
   ended: boolean
 }
@@ -139,6 +152,8 @@ interface ActiveCodexTurn {
   readonly connection: CodexAppServerConnection
   readonly events: ActiveTurnQueue
   readonly signal: AbortSignal
+  readonly watchdog: TurnWatchdog
+  readonly terminal: TurnTerminal
   readonly threadId: string
   readonly turnId: string
   readonly replayState: CodexReplayState
@@ -203,14 +218,149 @@ function abortError(signal: AbortSignal): Error {
     : new Error(`codex-plugin-dsh: operation aborted: ${String(signal.reason)}`)
 }
 
-function phaseOf(value: unknown): ActiveBlock['phase'] {
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+  if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+    (timer as { unref(): void }).unref()
+  }
+}
+
+/** A one-shot terminal marker for one App Server turn. */
+class TurnTerminal {
+  readonly promise: Promise<void>
+  private readonly resolvePromise: () => void
+  done = false
+
+  constructor() {
+    const { promise, resolve } = Promise.withResolvers<void>()
+    this.promise = promise
+    this.resolvePromise = resolve
+  }
+
+  resolve(): void {
+    if (this.done) return
+    this.done = true
+    this.resolvePromise()
+  }
+}
+
+/** Separate setup, progress, and optional hard-limit signals for one DSH turn. */
+export class TurnWatchdog {
+  readonly signal: AbortSignal
+  private readonly controller = new AbortController()
+  private readonly onParentAbort: () => void
+  private idleTimer: ReturnType<typeof setTimeout> | undefined
+  private hardTimer: ReturnType<typeof setTimeout> | undefined
+  private paused = false
+  private started = false
+  private closed = false
+
+  constructor(
+    private readonly parent: AbortSignal | undefined,
+    private readonly idleTimeoutMs: number,
+    hardTimeoutMs: number,
+  ) {
+    this.signal = this.controller.signal
+    this.onParentAbort = () => { this.abort(this.parent?.reason) }
+    if (parent !== undefined) {
+      if (parent.aborted) this.abort(parent.reason)
+      else parent.addEventListener('abort', this.onParentAbort, { once: true })
+    }
+    if (hardTimeoutMs > 0) {
+      this.hardTimer = setTimeout(() => {
+        this.abort(new LlmError(
+          `codex-plugin-dsh: App Server turn exceeded the hard limit of ${hardTimeoutMs} ms`,
+          'TIMEOUT',
+        ))
+      }, hardTimeoutMs)
+      unrefTimer(this.hardTimer)
+    }
+  }
+
+  startIdle(): void {
+    this.started = true
+    this.paused = false
+    this.touch()
+  }
+
+  touch(): void {
+    if (this.closed || !this.started || this.paused || this.idleTimeoutMs <= 0) return
+    this.clearIdle()
+    this.idleTimer = setTimeout(() => {
+      this.abort(new LlmError(
+        `codex-plugin-dsh: App Server turn made no progress for ${this.idleTimeoutMs} ms`,
+        'TIMEOUT',
+      ))
+    }, this.idleTimeoutMs)
+    unrefTimer(this.idleTimer)
+  }
+
+  pause(): void {
+    this.paused = true
+    this.clearIdle()
+  }
+
+  resume(): void {
+    if (this.closed) return
+    this.paused = false
+    this.touch()
+  }
+
+  abort(reason: unknown): void {
+    if (this.closed || this.controller.signal.aborted) return
+    this.clearIdle()
+    if (this.hardTimer !== undefined) clearTimeout(this.hardTimer)
+    this.controller.abort(reason instanceof Error
+      ? reason
+      : new Error(`codex-plugin-dsh: App Server turn aborted: ${String(reason)}`))
+  }
+
+  dispose(): void {
+    if (this.closed) return
+    this.closed = true
+    this.clearIdle()
+    if (this.hardTimer !== undefined) clearTimeout(this.hardTimer)
+    this.parent?.removeEventListener('abort', this.onParentAbort)
+  }
+
+  private clearIdle(): void {
+    if (this.idleTimer === undefined) return
+    clearTimeout(this.idleTimer)
+    this.idleTimer = undefined
+  }
+}
+
+function waitForTerminal(terminal: TurnTerminal, timeoutMs: number): Promise<void> {
+  if (terminal.done) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs)
+    unrefTimer(timer)
+    void terminal.promise.then(() => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+}
+
+/**
+ * Normalize a Codex assistant-message phase.
+ *
+ * `commentary` and `partial_answer` are assistant text too; only their
+ * completion semantics differ. `partial_answer` is emitted by newer providers.
+ */
+export function codexMessagePhase(value: unknown): CodexMessagePhase {
   if (value === undefined || value === null) return null
-  if (value === 'commentary' || value === 'final_answer') return value
+  if (value === 'commentary' || value === 'partial_answer' || value === 'final_answer') return value
   throw new Error(`codex-plugin-dsh: App Server returned unknown agent message phase ${JSON.stringify(value)}`)
 }
 
-function blockType(phase: ActiveBlock['phase']): ActiveBlock['type'] {
-  return phase === 'commentary' ? 'reasoning' : 'text'
+/**
+ * Map Codex assistant text to visible DSH text.
+ *
+ * Codex `commentary` is mid-turn progress narration, not hidden analysis.
+ * Keeping it out of DSH reasoning is what lets users see progress updates.
+ */
+export function codexMessageBlockType(_phase: CodexMessagePhase): CodexMessageBlockType {
+  return 'text'
 }
 
 function messageText(value: unknown): string {
@@ -301,11 +451,49 @@ function catalogModel(value: unknown): CatalogModel | undefined {
   }
 }
 
+/**
+ * Build the config that keeps Codex host tools out of the DSH-owned tool loop.
+ *
+ * `code_mode_host` and `computer_use`/`browser_use` are disabled too. Note
+ * that Codex 0.177.4 can still expose its functions.exec/wait/sleep
+ * orchestration surface for calling nested DSH dynamic tools even with
+ * `code_mode_host: false`; that surface is not an independent shell, and the
+ * nested DSH tools still execute through DSH.
+ */
+export function codexIsolationConfig(current: Record<string, unknown>): Record<string, unknown> {
+  const disabledMcpServers = Object.fromEntries(
+    Object.keys(recordValue(current.mcp_servers)).map(name => [name, { enabled: false }]),
+  )
+  const disabledApps = Object.fromEntries(
+    Object.keys(recordValue(current.apps))
+      .filter(name => name !== '_default')
+      .map(name => [name, { enabled: false }]),
+  )
+  return {
+    features: {
+      shell_tool: false,
+      unified_exec: false,
+      code_mode_host: false,
+      computer_use: false,
+      browser_use: false,
+      multi_agent: false,
+      plugins: false,
+    },
+    agents: { enabled: false },
+    web_search: 'disabled',
+    tools: { view_image: false },
+    apps: { _default: { enabled: false }, ...disabledApps },
+    mcp_servers: disabledMcpServers,
+  }
+}
+
 /** Local Codex App Server route with session-aware history, permissions, and process ownership. */
 export class CodexAppServerAdapter extends LlmAdapter {
   private cachedModels: { readonly expiresAt: number; readonly models: readonly CatalogModel[] } | undefined
   private pendingModels: Promise<readonly CatalogModel[]> | undefined
+  private modelRetryAt = 0
   private readonly activeTurns = new Map<string, ActiveCodexTurn>()
+  private readonly closingTurns = new Map<string, Promise<void>>()
 
   constructor(
     private readonly ctx: Context,
@@ -333,14 +521,26 @@ export class CodexAppServerAdapter extends LlmAdapter {
     modelId: string,
     signal?: AbortSignal,
   ): Promise<LlmResolvedModelInfo> {
-    const model = (await this.models(signal)).find(candidate => candidate.id === modelId)
-    if (model === undefined) return { provider, id: modelId, name: modelId, inputModalities: ['text'] }
+    const contextWindow = this.config.contextWindows[modelId] ?? this.config.contextWindow
+    let models: readonly CatalogModel[]
+    try {
+      models = await this.models(signal)
+    } catch (error) {
+      if (signal?.aborted === true) throw error
+      console.warn(
+        `codex-plugin-dsh: model catalog unavailable; using configured metadata for ${JSON.stringify(modelId)}: ${thrown(error).message}`,
+      )
+      return this.fallbackModelInfo(provider, modelId, contextWindow)
+    }
+    const model = models.find(candidate => candidate.id === modelId)
+    if (model === undefined) return this.fallbackModelInfo(provider, modelId, contextWindow)
     return {
       provider,
       id: model.id,
       name: model.name,
       ...model.description === undefined ? {} : { description: model.description },
       inputModalities: model.inputModalities,
+      context: { contextWindow },
       ...model.supportedReasoningEfforts.length === 0
         ? {}
         : {
@@ -356,6 +556,14 @@ export class CodexAppServerAdapter extends LlmAdapter {
             },
           },
     }
+  }
+
+  private fallbackModelInfo(
+    provider: string,
+    modelId: string,
+    contextWindow: number,
+  ): LlmResolvedModelInfo {
+    return { provider, id: modelId, name: modelId, inputModalities: ['text'], context: { contextWindow } }
   }
 
   override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -385,6 +593,8 @@ export class CodexAppServerAdapter extends LlmAdapter {
     const requestedToolSignature = codexToolSignature(options.tools)
     let active = this.activeTurns.get(sessionId)
     if (active === undefined) {
+      const closing = this.closingTurns.get(sessionId)
+      if (closing !== undefined) await closing.catch(() => {})
       active = await this.startTurn(options, sessionId, cwd)
     } else {
       if (active.model !== options.model) {
@@ -394,6 +604,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
         throw new Error('codex-plugin-dsh: the DSH tool catalog changed while an App Server dynamic tool call was pending')
       }
       options.signal?.throwIfAborted()
+      active.signal.throwIfAborted()
       const pending = active.awaiting
       if (pending === undefined) {
         throw new Error('codex-plugin-dsh: an App Server turn is already active for this DSH session')
@@ -412,6 +623,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
       }
       pending.response.resolve(continuation.response)
       delete active.awaiting
+      active.watchdog.resume()
       active.blocks.clear()
       active.nextBlockIndex = 0
       active.finalOutput = false
@@ -434,7 +646,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
             throw new Error(`codex-plugin-dsh: App Server returned invalid arguments for DSH tool ${JSON.stringify(call.tool)}`)
           }
           const index = active.nextBlockIndex++
-          const id = CallId(call.callId)
+          const id = ToolCallId(call.callId)
           yield { type: 'block-start', index, blockType: 'tool-call' }
           yield { type: 'tool-call-delta', index, id, name: call.tool, argumentsDelta: argumentsText }
           yield { type: 'block-end', index, block: { type: 'tool-call', id, name: call.tool, arguments: argumentsText } }
@@ -442,8 +654,9 @@ export class CodexAppServerAdapter extends LlmAdapter {
           active.blocks.clear()
           active.nextBlockIndex = 0
           active.finalOutput = false
+          active.watchdog.pause()
           keepAlive = true
-          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          yield { type: 'finish', reason: { kind: 'tool-calls' }, replayState: { response: active.replayState } }
           return
         }
         const { method, params } = event.notification
@@ -457,10 +670,10 @@ export class CodexAppServerAdapter extends LlmAdapter {
           if (item.type !== 'agentMessage') continue
           const itemId = string(item.id, 'agent message item id')
           if (active.blocks.has(itemId)) continue
-          const phase = phaseOf(item.phase)
+          const phase = codexMessagePhase(item.phase)
           const block: ActiveBlock = {
             index: active.nextBlockIndex++,
-            type: blockType(phase),
+            type: codexMessageBlockType(phase),
             phase,
             text: '',
             ended: false,
@@ -500,10 +713,10 @@ export class CodexAppServerAdapter extends LlmAdapter {
           }
           if (item.type !== 'agentMessage') continue
           const itemId = string(item.id, 'completed agent message item id')
-          const phase = phaseOf(item.phase)
+          const phase = codexMessagePhase(item.phase)
           let block = active.blocks.get(itemId)
           if (block === undefined) {
-            block = { index: active.nextBlockIndex++, type: blockType(phase), phase, text: '', ended: false }
+            block = { index: active.nextBlockIndex++, type: codexMessageBlockType(phase), phase, text: '', ended: false }
             active.blocks.set(itemId, block)
             yield { type: 'block-start', index: block.index, blockType: block.type }
           }
@@ -522,7 +735,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
             yield { type: 'block-end', index: block.index, block: { type: 'reasoning', text: block.text } }
           } else {
             yield { type: 'block-end', index: block.index, block: { type: 'text', text: block.text } }
-            if (block.phase !== 'commentary' && block.text.trim().length > 0) active.finalOutput = true
+            if (block.text.trim().length > 0) active.finalOutput = true
           }
           continue
         }
@@ -537,7 +750,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
         const completedTurn = object(params.turn, 'turn/completed turn')
         if (contextWindowExceeded(completedTurn)) {
           if (active.usage !== undefined) yield { type: 'usage', usage: active.usage }
-          yield { type: 'finish', reason: { kind: 'max-tokens' }, replayState: active.replayState }
+          yield { type: 'finish', reason: { kind: 'max-tokens' }, replayState: { response: active.replayState } }
           return
         }
         if (completedTurn.status !== 'completed') throw turnFailure(completedTurn)
@@ -546,7 +759,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
         }
         if (!active.finalOutput) throw new Error('codex-plugin-dsh: App Server completed without a final answer or image')
         if (active.usage !== undefined) yield { type: 'usage', usage: active.usage }
-        yield { type: 'finish', reason: { kind: 'stop' }, replayState: active.replayState }
+        yield { type: 'finish', reason: { kind: 'stop' }, replayState: { response: active.replayState } }
         return
       }
     } finally {
@@ -559,36 +772,59 @@ export class CodexAppServerAdapter extends LlmAdapter {
     sessionId: string,
     cwd: string,
   ): Promise<ActiveCodexTurn> {
-    const signal = combinedSignal(options.signal, this.config.turnTimeoutMs)
-    const imageUrls = new Map<string, Promise<string>>()
-    const resolveImageUrl = (attachment: ImageAttachmentRef): Promise<string> => {
-      const key = String(attachment.attachmentId)
-      const existing = imageUrls.get(key)
-      if (existing !== undefined) return existing
-      const pending = attachmentDataUrl(this.ctx.attachments, attachment, signal)
-      imageUrls.set(key, pending)
-      return pending
-    }
-    let history = await prepareCodexHistory(options.messages, CODEX_APP_SERVER_PROVIDER, resolveImageUrl)
-    const toolSignature = codexToolSignature(options.tools)
-    if (history.checkpoint !== undefined && history.checkpoint.toolSignature !== toolSignature) {
-      history = await prepareCodexHistory(options.messages, CODEX_APP_SERVER_PROVIDER, resolveImageUrl, true)
-    }
-    const availableTools = new Set((options.tools ?? []).map(tool => tool.name))
+    const watchdog = new TurnWatchdog(options.signal, this.config.idleTimeoutMs, this.config.turnTimeoutMs)
     const events = new ActiveTurnQueue()
+    const terminal = new TurnTerminal()
     let threadId: string | undefined
     let turnId: string | undefined
     let connection: CodexAppServerConnection | undefined
     const observer: AppServerConnectionObserver = {
-      notification: notification => { events.push({ kind: 'notification', notification }) },
-      failure: error => { events.fail(error) },
+      notification: notification => {
+        watchdog.touch()
+        events.push({ kind: 'notification', notification })
+        if (notification.method === 'turn/completed') terminal.resolve()
+      },
+      failure: error => {
+        events.fail(error)
+        terminal.resolve()
+      },
     }
     try {
+      const imageUrls = new Map<string, Promise<string>>()
+      const resolveImageUrl = (attachment: ImageAttachmentRef): Promise<string> => {
+        const key = String(attachment.attachmentId)
+        const existing = imageUrls.get(key)
+        if (existing !== undefined) return existing
+        const pending = attachmentDataUrl(this.ctx.attachments, attachment, watchdog.signal)
+        imageUrls.set(key, pending)
+        return pending
+      }
+      const prompt = prepareCodexPrompt(options.system, options.messages)
+      let history = await prepareCodexHistory(
+        prompt.messages,
+        CODEX_APP_SERVER_PROVIDER,
+        resolveImageUrl,
+        false,
+        this.config.allowReasoningLoss,
+      )
+      const toolSignature = codexToolSignature(options.tools)
+      if (history.checkpoint !== undefined && history.checkpoint.toolSignature !== toolSignature) {
+        history = await prepareCodexHistory(
+          prompt.messages,
+          CODEX_APP_SERVER_PROVIDER,
+          resolveImageUrl,
+          true,
+          this.config.allowReasoningLoss,
+        )
+      }
+      const availableTools = new Set((options.tools ?? []).map(tool => tool.name))
+      const requestSignal = (): AbortSignal => combinedSignal(watchdog.signal, this.config.requestTimeoutMs)
       connection = await this.openConnection(
         cwd,
-        signal,
+        requestSignal(),
         (method, params) => {
           if (method !== 'item/tool/call') return this.handleServerRequest(method, params)
+          watchdog.touch()
           const response = Promise.withResolvers<unknown>()
           events.push({
             kind: 'dynamic-tool',
@@ -599,36 +835,59 @@ export class CodexAppServerAdapter extends LlmAdapter {
         },
         observer,
       )
-      await connection.initialize(signal)
-      const isolationConfig = await this.isolationConfig(connection, signal)
-      const dynamicTools = history.checkpoint?.toolSignature === toolSignature
+      await connection.initialize(requestSignal())
+      const isolationConfig = await this.isolationConfig(connection, requestSignal())
+      let dynamicTools = history.checkpoint?.toolSignature === toolSignature
         ? undefined
         : codexDynamicTools(options.tools)
-      const threadResult = history.checkpoint === undefined
-        ? await connection.request(
-            'thread/start',
-            this.threadParams(options, cwd, isolationConfig, dynamicTools ?? []),
-            signal,
+      let threadResult: Record<string, unknown>
+      if (history.checkpoint === undefined) {
+        threadResult = await connection.request(
+          'thread/start',
+          this.threadParams(options, cwd, isolationConfig, prompt.baseInstructions, dynamicTools ?? []),
+          requestSignal(),
+        )
+      } else {
+        try {
+          threadResult = await connection.request('thread/fork', {
+            ...this.threadParams(options, cwd, isolationConfig, prompt.baseInstructions),
+            threadId: history.checkpoint.threadId,
+            lastTurnId: history.checkpoint.turnId,
+          }, requestSignal())
+        } catch (error) {
+          if (!this.config.allowReasoningLoss) throw error
+          console.warn(
+            `codex-plugin-dsh: checkpoint restore failed; rebuilding Codex history without same-provider reasoning: ${thrown(error).message}`,
           )
-        : await connection.request('thread/fork', {
-          ...this.threadParams(options, cwd, isolationConfig),
-          threadId: history.checkpoint.threadId,
-          lastTurnId: history.checkpoint.turnId,
-        }, signal)
+          history = await prepareCodexHistory(
+            prompt.messages,
+            CODEX_APP_SERVER_PROVIDER,
+            resolveImageUrl,
+            true,
+            true,
+          )
+          dynamicTools = codexDynamicTools(options.tools)
+          threadResult = await connection.request(
+            'thread/start',
+            this.threadParams(options, cwd, isolationConfig, prompt.baseInstructions, dynamicTools ?? []),
+            requestSignal(),
+          )
+        }
+      }
       const thread = object(threadResult.thread, 'thread result')
       threadId = string(thread.id, 'thread id')
       if (history.injectItems.length > 0) {
         await connection.request('thread/inject_items', {
           threadId,
           items: history.injectItems,
-        }, signal)
+        }, requestSignal())
       }
       const turnResult = await connection.request('turn/start', {
         threadId,
         input: history.turnInput,
         model: options.model,
         ...options.reasoningEffort === undefined ? {} : { effort: options.reasoningEffort },
-      }, signal)
+      }, requestSignal())
       const turn = object(turnResult.turn, 'turn/start turn')
       turnId = string(turn.id, 'turn id')
       let active!: ActiveCodexTurn
@@ -638,7 +897,9 @@ export class CodexAppServerAdapter extends LlmAdapter {
         toolSignature,
         connection,
         events,
-        signal,
+        signal: watchdog.signal,
+        watchdog,
+        terminal,
         threadId,
         turnId,
         replayState: {
@@ -650,20 +911,20 @@ export class CodexAppServerAdapter extends LlmAdapter {
           toolSignature,
         },
         resolveImageUrl,
-        onAbort: () => {
-          connection?.interrupt(threadId as string, turnId as string)
-          void this.closeTurn(active)
-        },
+        onAbort: () => { void this.closeTurn(active) },
         blocks: new Map(),
         completedImages: new Set(),
         nextBlockIndex: 0,
         finalOutput: false,
       }
-      signal.addEventListener('abort', active.onAbort, { once: true })
+      watchdog.signal.addEventListener('abort', active.onAbort, { once: true })
+      watchdog.startIdle()
       this.activeTurns.set(active.sessionId, active)
       return active
     } catch (error) {
       events.fail(thrown(error))
+      terminal.resolve()
+      watchdog.dispose()
       await connection?.close()
       throw error
     }
@@ -673,22 +934,32 @@ export class CodexAppServerAdapter extends LlmAdapter {
     if (active.closing !== undefined) return active.closing
     const closing = this.finishCloseTurn(active)
     active.closing = closing
+    this.closingTurns.set(active.sessionId, closing)
+    void closing.then(
+      () => { if (this.closingTurns.get(active.sessionId) === closing) this.closingTurns.delete(active.sessionId) },
+      () => { if (this.closingTurns.get(active.sessionId) === closing) this.closingTurns.delete(active.sessionId) },
+    )
     return closing
   }
 
   private async finishCloseTurn(active: ActiveCodexTurn): Promise<void> {
     if (this.activeTurns.get(active.sessionId) === active) this.activeTurns.delete(active.sessionId)
     active.signal.removeEventListener('abort', active.onAbort)
-    const closed = new Error('codex-plugin-dsh: App Server turn closed before a pending DSH tool result was returned')
-    active.awaiting?.response.reject(closed)
-    active.events.fail(closed)
+    active.watchdog.dispose()
+    const failure = active.signal.aborted
+      ? abortError(active.signal)
+      : new Error('codex-plugin-dsh: App Server turn closed before a pending DSH tool result was returned')
+    if (!active.terminal.done) active.connection.interrupt(active.threadId, active.turnId)
+    active.awaiting?.response.reject(failure)
+    active.events.fail(failure)
+    if (!active.terminal.done) await waitForTerminal(active.terminal, this.config.settleTimeoutMs)
     await active.connection.close()
   }
 
   /** Close an unfinished App Server turn after the owning DSH turn ends. */
   closeSession(sessionId: string): void {
     const active = this.activeTurns.get(sessionId)
-    if (active !== undefined) void this.closeTurn(active)
+    if (active !== undefined) void this.closeTurn(active).catch(() => {})
   }
 
   /** Dispose every App Server process retained across DSH tool execution. */
@@ -700,16 +971,17 @@ export class CodexAppServerAdapter extends LlmAdapter {
     options: GenerateOptions,
     cwd: string,
     isolationConfig: Record<string, unknown>,
+    baseInstructions: string | undefined,
     dynamicTools?: readonly unknown[],
   ): Record<string, unknown> {
     return {
-      cwd,
+      cwd: this.config.remoteCwd ?? cwd,
       model: options.model,
       approvalPolicy: 'never',
       sandbox: 'read-only',
       config: isolationConfig,
       ephemeral: false,
-      ...options.system === undefined ? {} : { baseInstructions: options.system },
+      ...baseInstructions === undefined ? {} : { baseInstructions },
       developerInstructions: CODEX_APP_SERVER_DEVELOPER_INSTRUCTIONS,
       ...dynamicTools === undefined ? {} : { dynamicTools },
     }
@@ -720,32 +992,15 @@ export class CodexAppServerAdapter extends LlmAdapter {
     signal: AbortSignal,
   ): Promise<Record<string, unknown>> {
     const result = await connection.request('config/read', { includeLayers: false }, signal)
-    const current = recordValue(result.config)
-    const disabledMcpServers = Object.fromEntries(
-      Object.keys(recordValue(current.mcp_servers)).map(name => [name, { enabled: false }]),
-    )
-    const disabledApps = Object.fromEntries(
-      Object.keys(recordValue(current.apps))
-        .filter(name => name !== '_default')
-        .map(name => [name, { enabled: false }]),
-    )
-    return {
-      features: {
-        shell_tool: false,
-        unified_exec: false,
-        multi_agent: false,
-        plugins: false,
-      },
-      agents: { enabled: false },
-      web_search: 'disabled',
-      tools: { view_image: false },
-      apps: { _default: { enabled: false }, ...disabledApps },
-      mcp_servers: disabledMcpServers,
-    }
+    return codexIsolationConfig(recordValue(result.config))
   }
 
   private async models(parentSignal?: AbortSignal): Promise<readonly CatalogModel[]> {
-    if (this.cachedModels !== undefined && this.cachedModels.expiresAt > Date.now()) return this.cachedModels.models
+    const now = Date.now()
+    if (this.cachedModels !== undefined) {
+      if (this.cachedModels.expiresAt > now) return this.cachedModels.models
+      if (this.modelRetryAt > now) return this.cachedModels.models
+    }
     if (this.pendingModels !== undefined) return this.pendingModels
     const signal = combinedSignal(parentSignal, this.config.catalogTimeoutMs)
     const pending = this.loadModels(signal)
@@ -753,7 +1008,21 @@ export class CodexAppServerAdapter extends LlmAdapter {
     try {
       const models = await pending
       this.cachedModels = { expiresAt: Date.now() + this.config.modelCacheMs, models }
+      this.modelRetryAt = 0
       return models
+    } catch (error) {
+      if (parentSignal?.aborted === true) throw error
+      if (this.cachedModels !== undefined) {
+        // Codex auth/workspace routing can fail transiently. Never turn a
+        // catalog refresh failure into a failed DSH step while usable model
+        // metadata is still available.
+        this.modelRetryAt = Date.now() + Math.min(this.config.modelCacheMs, 60_000)
+        console.warn(
+          `codex-plugin-dsh: model catalog refresh failed; using stale model catalog: ${thrown(error).message}`,
+        )
+        return this.cachedModels.models
+      }
+      throw error
     } finally {
       if (this.pendingModels === pending) this.pendingModels = undefined
     }

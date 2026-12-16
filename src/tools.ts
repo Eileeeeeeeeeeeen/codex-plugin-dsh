@@ -2,10 +2,56 @@
 
 import { createHash } from 'node:crypto'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import type { CallId, ContentBlock, Message, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { RequestMessage, ToolCallId, ToolResultMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 
 /** Namespace that keeps DSH-owned tools distinct from Codex built-in tools. */
 export const DSH_TOOL_NAMESPACE = 'dsh'
+
+/** DSH's reserved prefix for MCP tools, which Codex App Server rejects verbatim. */
+export const DSH_MCP_TOOL_PREFIX = 'mcp__'
+
+/** Prefix used for DSH MCP tools in the Codex App Server dynamic-tool namespace. */
+export const CODEX_MCP_TOOL_PREFIX = 'srv__'
+
+/** Translate one DSH tool name into the name advertised to Codex App Server. */
+export function codexToolName(name: string): string {
+  return name.startsWith(DSH_MCP_TOOL_PREFIX)
+    ? `${CODEX_MCP_TOOL_PREFIX}${name.slice(DSH_MCP_TOOL_PREFIX.length)}`
+    : name
+}
+
+/** Build the DSH-to-Codex name map and reject collisions at the boundary. */
+export function codexToolNames(tools: readonly ToolSchema[] | undefined): ReadonlyMap<string, string> {
+  const mapping = new Map<string, string>()
+  const reverse = new Map<string, string>()
+  for (const tool of tools ?? []) {
+    const mapped = codexToolName(tool.name)
+    const existing = reverse.get(mapped)
+    if (existing !== undefined && existing !== tool.name) {
+      throw new Error(
+        `codex-plugin-dsh: DSH tools ${JSON.stringify(existing)} and ${JSON.stringify(tool.name)} both map to Codex tool name ${JSON.stringify(mapped)}`,
+      )
+    }
+    mapping.set(tool.name, mapped)
+    reverse.set(mapped, tool.name)
+  }
+  return mapping
+}
+
+/** Resolve one Codex dynamic-tool name back to the exact DSH tool name. */
+export function dshToolName(codexName: string, availableTools: ReadonlySet<string>): string | undefined {
+  let found: string | undefined
+  for (const dshName of availableTools) {
+    if (codexToolName(dshName) !== codexName) continue
+    if (found !== undefined && found !== dshName) {
+      throw new Error(
+        `codex-plugin-dsh: DSH tools ${JSON.stringify(found)} and ${JSON.stringify(dshName)} both map to Codex tool name ${JSON.stringify(codexName)}`,
+      )
+    }
+    found = dshName
+  }
+  return found
+}
 
 /** App Server dynamic-tool declaration assembled from one DSH request. */
 export interface CodexDynamicToolNamespace {
@@ -67,13 +113,14 @@ function requiredString(value: unknown, label: string): string {
  */
 export function codexDynamicTools(tools: readonly ToolSchema[] | undefined): readonly CodexDynamicToolNamespace[] {
   if (tools === undefined || tools.length === 0) return []
+  const mapping = codexToolNames(tools)
   return [{
     type: 'namespace',
     name: DSH_TOOL_NAMESPACE,
     description: 'Tools assembled and executed by DeepSeek Harness for this session.',
     tools: tools.map(tool => ({
       type: 'function',
-      name: tool.name,
+      name: mapping.get(tool.name) ?? codexToolName(tool.name),
       description: tool.description,
       inputSchema: tool.parameters,
     })),
@@ -103,9 +150,10 @@ export function codexDynamicToolCall(
   if (namespace !== DSH_TOOL_NAMESPACE) {
     throw new Error(`codex-plugin-dsh: App Server requested unsupported dynamic tool namespace ${JSON.stringify(namespace)}`)
   }
-  const tool = requiredString(params.tool, 'dynamic tool name')
-  if (!availableTools.has(tool)) {
-    throw new Error(`codex-plugin-dsh: App Server requested unregistered DSH tool ${JSON.stringify(tool)}`)
+  const requested = requiredString(params.tool, 'dynamic tool name')
+  const tool = dshToolName(requested, availableTools)
+  if (tool === undefined) {
+    throw new Error(`codex-plugin-dsh: App Server requested unregistered DSH tool ${JSON.stringify(requested)}`)
   }
   return {
     threadId: requiredString(params.threadId, 'dynamic tool thread id'),
@@ -118,19 +166,13 @@ export function codexDynamicToolCall(
 }
 
 function matchingToolResult(
-  messages: readonly Message[],
+  messages: readonly RequestMessage[],
   callId: string,
-): { readonly index: number; readonly block: Extract<ContentBlock, { type: 'tool-result' }> } {
+): { readonly index: number; readonly message: ToolResultMessage } {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
-    if (message?.role !== 'user' || message.source.kind !== 'tool' || String(message.source.callId) !== callId) continue
-    if (message.content.length !== 1 || message.content[0]?.type !== 'tool-result') {
-      throw new Error(`codex-plugin-dsh: DSH tool result ${JSON.stringify(callId)} has invalid content`)
-    }
-    if (String(message.content[0].toolCallId) !== callId) {
-      throw new Error(`codex-plugin-dsh: DSH tool result ${JSON.stringify(callId)} has mismatched correlation`)
-    }
-    return { index, block: message.content[0] }
+    if (message?.role !== 'tool' || String(message.toolCallId) !== callId) continue
+    return { index, message }
   }
   throw new Error(`codex-plugin-dsh: DSH did not return tool result ${JSON.stringify(callId)}`)
 }
@@ -143,12 +185,12 @@ function matchingToolResult(
  * @returns Dynamic-tool response and later DSH context consumed by the still-running App Server turn.
  */
 export async function codexDynamicToolResult(
-  messages: readonly Message[],
-  callId: CallId | string,
+  messages: readonly RequestMessage[],
+  callId: ToolCallId | string,
   resolveImageUrl: CodexToolImageUrlResolver,
 ): Promise<CodexDynamicToolContinuation> {
   const matched = matchingToolResult(messages, String(callId))
-  const contentItems = await Promise.all(matched.block.content.map(async (block) => {
+  const contentItems = await Promise.all(matched.message.content.map(async (block) => {
     if (block.type === 'text') return { type: 'inputText' as const, text: block.text }
     if (block.type === 'image') {
       return { type: 'inputImage' as const, imageUrl: await resolveImageUrl(block.attachment) }
@@ -157,10 +199,11 @@ export async function codexDynamicToolResult(
       `codex-plugin-dsh: DSH tool result ${JSON.stringify(String(callId))} contains unsupported ${JSON.stringify(block.type)} content`,
     )
   }))
-  const steerInput = (await Promise.all(messages.slice(matched.index + 1).map(async (message) => {
-    if (message.role === 'assistant' || message.source.kind === 'tool') {
+  const steerInput = (await Promise.all(messages.slice(matched.index + 1).flatMap(async (message) => {
+    if (message.role === 'assistant' || message.role === 'tool') {
       throw new Error(`codex-plugin-dsh: unexpected message followed DSH tool result ${JSON.stringify(String(callId))}`)
     }
+    if (message.role === 'developer') return []
     return Promise.all(message.content.map(async (block) => {
       if (block.type === 'text') return { type: 'text' as const, text: block.text, text_elements: [] as const }
       if (block.type === 'image') return { type: 'image' as const, url: await resolveImageUrl(block.attachment) }
@@ -170,7 +213,7 @@ export async function codexDynamicToolResult(
     }))
   }))).flat()
   return {
-    response: { contentItems, success: matched.block.isError !== true },
+    response: { contentItems, success: matched.message.isError !== true },
     steerInput,
   }
 }

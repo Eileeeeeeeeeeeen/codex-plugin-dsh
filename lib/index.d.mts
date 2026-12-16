@@ -7,10 +7,17 @@ declare const CODEX_APP_SERVER_PROVIDER = "codex-app-server";
 /** Resolved process and timeout configuration owned by the plugin deployment. */
 interface AdapterConfig {
   readonly executable: string;
+  readonly remoteCwd?: string;
+  readonly contextWindow: number;
+  readonly contextWindows: Record<string, number>;
   readonly env: Record<string, string>;
   readonly modelCacheMs: number;
   readonly catalogTimeoutMs: number;
   readonly turnTimeoutMs: number;
+  readonly idleTimeoutMs: number;
+  readonly requestTimeoutMs: number;
+  readonly settleTimeoutMs: number;
+  readonly allowReasoningLoss: boolean;
   readonly disposeGraceMs: number;
   readonly stderrMaxBytes: number;
   readonly modelPageSize: number;
@@ -21,11 +28,14 @@ declare class CodexAppServerAdapter extends LlmAdapter {
   private readonly config;
   private cachedModels;
   private pendingModels;
+  private modelRetryAt;
   private readonly activeTurns;
+  private readonly closingTurns;
   constructor(ctx: Context, config: AdapterConfig);
   providerInfo(provider: string): LlmProviderInfo;
   listModels(provider: string): Promise<readonly LlmModelInfo[]>;
   resolveModel(provider: string, modelId: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo>;
+  private fallbackModelInfo;
   stream(options: GenerateOptions): AsyncIterable<StreamChunk>;
   private startTurn;
   private closeTurn;
@@ -49,14 +59,28 @@ declare const inject: string[];
 interface Config {
   /** Bare command or absolute path resolved in the DSH subprocess execution world. */
   executable?: string;
+  /** Fixed App Server thread working directory, for remote App Servers; empty uses the DSH session cwd. */
+  remoteCwd?: string;
+  /** Context window advertised to DSH for models without a per-model override. */
+  contextWindow?: number;
+  /** Per-model context-window overrides, keyed by Codex model id. */
+  contextWindows?: Record<string, number>;
   /** Explicit environment layered over DSH's credential-scrubbed child environment. */
   env?: Record<string, string>;
   /** Milliseconds to retain one successful App Server model catalog. */
   modelCacheMs?: number;
   /** Milliseconds allowed for login and model discovery. */
   catalogTimeoutMs?: number;
-  /** Milliseconds allowed for one Codex turn. */
+  /** Milliseconds allowed for one App Server turn; 0 disables the hard cap. */
   turnTimeoutMs?: number;
+  /** Milliseconds without App Server progress before aborting; 0 disables it. */
+  idleTimeoutMs?: number;
+  /** Milliseconds allowed for each setup JSON-RPC request. */
+  requestTimeoutMs?: number;
+  /** Milliseconds to wait for a closing App Server turn to become terminal. */
+  settleTimeoutMs?: number;
+  /** Drop same-provider historical reasoning while rebuilding history instead of failing. */
+  allowReasoningLoss?: boolean;
   /** Grace between managed subprocess termination tiers. */
   disposeGraceMs?: number;
   /** Maximum App Server stderr bytes retained for a failure diagnostic. */

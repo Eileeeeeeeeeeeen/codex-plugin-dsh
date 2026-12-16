@@ -1,7 +1,8 @@
 /** DSH message history mapping and durable Codex thread checkpoints. */
 
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, RequestMessage, ToolResultMessage } from '@deepseek-ai/dsh-llm'
+import { codexToolName } from './tools.ts'
 
 /** Replay data persisted on each successful DSH assistant message. */
 export interface CodexReplayState {
@@ -37,9 +38,49 @@ export interface PreparedCodexHistory {
   readonly turnInput: readonly (CodexTextInput | CodexImageInput)[]
 }
 
+/** DSH prompt material prepared for one Codex App Server thread. */
+export interface PreparedCodexPrompt {
+  /** DSH system prompt promoted to Codex base instructions. */
+  readonly baseInstructions?: string
+  /** DSH messages after system prompts are removed from ordinary history. */
+  readonly messages: readonly RequestMessage[]
+}
+
+/**
+ * Convert the DSH system prompt into Codex base instructions.
+ *
+ * DSH currently supplies the system prompt as a system-role message rather than
+ * `GenerateOptions.system`. Leaving it in ordinary history alongside Codex's
+ * own base prompt gives the model two conflicting instruction sets. Promote it
+ * to `baseInstructions` and keep it out of the imported message history.
+ */
+export function prepareCodexPrompt(
+  explicitSystem: string | undefined,
+  messages: readonly RequestMessage[],
+): PreparedCodexPrompt {
+  const parts: string[] = []
+  if (explicitSystem !== undefined && explicitSystem.trim().length > 0) parts.push(explicitSystem)
+  for (const message of messages) {
+    if (message.role !== 'system') continue
+    for (const block of message.content) {
+      if (block.type === 'text' && block.text.trim().length > 0) parts.push(block.text)
+    }
+  }
+  const baseInstructions = parts.length > 0 ? parts.join('\n\n') : undefined
+  return {
+    ...baseInstructions === undefined ? {} : { baseInstructions },
+    messages: messages.some(message => message.role === 'system')
+      ? messages.filter(message => message.role !== 'system')
+      : messages,
+  }
+}
+
 function replayState(value: unknown): CodexReplayState | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
-  const candidate = value as Record<string, unknown>
+  const envelope = value as Record<string, unknown>
+  const payload = 'response' in envelope ? envelope.response : envelope
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return undefined
+  const candidate = payload as Record<string, unknown>
   if (candidate.kind !== 'codex-app-server' || candidate.version !== 1) return undefined
   if (typeof candidate.threadId !== 'string' || candidate.threadId.length === 0) return undefined
   if (typeof candidate.turnId !== 'string' || candidate.turnId.length === 0) return undefined
@@ -57,8 +98,9 @@ function replayState(value: unknown): CodexReplayState | undefined {
 }
 
 function latestCheckpoint(
-  messages: readonly Message[],
+  messages: readonly RequestMessage[],
   provider: string,
+  allowReasoningLoss: boolean,
 ): { readonly index: number; readonly state: CodexReplayState } | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
@@ -66,6 +108,7 @@ function latestCheckpoint(
     const state = replayState(message.source.replayState)
     if (state === undefined) {
       if (message.content.some(block => block.type === 'tool-call')) continue
+      if (allowReasoningLoss) continue
       throw new Error(
         'codex-plugin-dsh: a prior Codex response has no compatible App Server checkpoint; start a new session',
       )
@@ -84,9 +127,9 @@ function textBlocks(blocks: readonly ContentBlock[], label: string): string[] {
   })
 }
 
-function isCurrentTurnInput(message: Message): boolean {
+function isCurrentTurnInput(message: RequestMessage): boolean {
   return message.role === 'user'
-    && message.source.kind !== 'tool'
+    && message.source?.kind !== 'tool'
     && message.content.length > 0
     && message.content.every(block => block.type === 'text' || block.type === 'image')
 }
@@ -106,31 +149,18 @@ async function inputContent(
 }
 
 async function toolOutput(
-  block: Extract<ContentBlock, { type: 'tool-result' }>,
+  content: readonly ContentBlock[],
+  label: string,
   resolveImageUrl: CodexImageUrlResolver,
 ): Promise<string | Record<string, unknown>[]> {
-  const label = `tool result ${JSON.stringify(block.toolCallId)}`
-  if (block.content.every(item => item.type === 'text')) {
-    return textBlocks(block.content, label).join('\n')
-  }
-  return inputContent(block.content, label, resolveImageUrl)
+  if (content.every(item => item.type === 'text')) return textBlocks(content, label).join('\n')
+  return inputContent(content, label, resolveImageUrl)
 }
 
 async function userHistoryItem(
-  message: Message,
+  message: Extract<RequestMessage, { role: 'user' | 'system' }>,
   resolveImageUrl: CodexImageUrlResolver,
 ): Promise<Record<string, unknown>[]> {
-  if (message.source.kind === 'tool') {
-    if (message.content.length !== 1 || message.content[0]?.type !== 'tool-result') {
-      throw new Error('codex-plugin-dsh: a DSH tool message has invalid tool-result content')
-    }
-    const block = message.content[0]
-    return [{
-      type: 'function_call_output',
-      call_id: block.toolCallId,
-      output: await toolOutput(block, resolveImageUrl),
-    }]
-  }
   return [{
     type: 'message',
     role: message.role,
@@ -138,7 +168,31 @@ async function userHistoryItem(
   }]
 }
 
-function assistantHistoryItems(message: Message): Record<string, unknown>[] {
+async function toolHistoryItem(
+  message: ToolResultMessage,
+  resolveImageUrl: CodexImageUrlResolver,
+): Promise<Record<string, unknown>> {
+  return {
+    type: 'function_call_output',
+    call_id: message.toolCallId,
+    output: await toolOutput(
+      message.content,
+      `tool result ${JSON.stringify(String(message.toolCallId))}`,
+      resolveImageUrl,
+    ),
+  }
+}
+
+interface AssistantHistoryOptions {
+  readonly provider?: string
+  readonly allowReasoningLoss?: boolean
+  readonly droppedReasoning: { count: number }
+}
+
+function assistantHistoryItems(
+  message: Extract<RequestMessage, { role: 'assistant' }>,
+  options: AssistantHistoryOptions,
+): Record<string, unknown>[] {
   const items: Record<string, unknown>[] = []
   let text: Array<{ readonly type: 'output_text'; readonly text: string; readonly annotations: readonly [] }> = []
   const flushText = (): void => {
@@ -156,36 +210,69 @@ function assistantHistoryItems(message: Message): Record<string, unknown>[] {
         items.push({
           type: 'function_call',
           call_id: block.id,
-          name: block.name,
+          name: codexToolName(block.name),
           arguments: block.arguments,
           status: 'completed',
         })
         break
-      case 'reasoning':
-        throw new Error(
-          'codex-plugin-dsh: another provider\'s reasoning history cannot be imported into Codex App Server; start a new session',
-        )
+      case 'reasoning': {
+        const sameProvider = options.provider !== undefined && message.source.provider === options.provider
+        if (sameProvider && options.allowReasoningLoss === true) {
+          options.droppedReasoning.count += 1
+          break
+        }
+        throw new Error(sameProvider
+          ? 'codex-plugin-dsh: historical reasoning cannot be imported into Codex App Server; set allowReasoningLoss or start a new session'
+          : 'codex-plugin-dsh: another provider\'s reasoning history cannot be imported into Codex App Server; start a new session')
+      }
       case 'image':
-      case 'tool-result':
         throw new Error(`codex-plugin-dsh: assistant history contains unsupported ${JSON.stringify(block.type)} content`)
       default:
-        throw new Error('codex-plugin-dsh: assistant history contains a plugin-defined content block that App Server cannot import')
+        throw new Error('codex-plugin-dsh: assistant history contains an unsupported content block that App Server cannot import')
     }
   }
   flushText()
   return items
 }
 
+/** Options for mapping DSH history into injectable Responses items. */
+export interface CodexResponseItemOptions {
+  /** Current provider route, used to identify same-provider reasoning. */
+  readonly provider?: string
+  /** Allow dropping same-provider reasoning while rebuilding a Codex thread. */
+  readonly allowReasoningLoss?: boolean
+}
+
 /** Map completed DSH history to raw Responses items accepted by `thread/inject_items`. */
 export async function responseItems(
-  messages: readonly Message[],
+  messages: readonly RequestMessage[],
   resolveImageUrl: CodexImageUrlResolver,
+  options: CodexResponseItemOptions = {},
 ): Promise<readonly Record<string, unknown>[]> {
+  const droppedReasoning = { count: 0 }
   const items = await Promise.all(messages.map(async (message) => {
-    if (message.role === 'assistant') return assistantHistoryItems(message)
-    if (message.role === 'user' || message.role === 'system') return userHistoryItem(message, resolveImageUrl)
-    throw new Error(`codex-plugin-dsh: unsupported history role ${JSON.stringify(message.role)}`)
+    switch (message.role) {
+      case 'assistant':
+        return assistantHistoryItems(message, {
+          ...options,
+          droppedReasoning,
+        })
+      case 'tool':
+        return [await toolHistoryItem(message, resolveImageUrl)]
+      case 'developer':
+        return []
+      case 'user':
+      case 'system':
+        return userHistoryItem(message, resolveImageUrl)
+      default:
+        throw new Error('codex-plugin-dsh: unsupported history role')
+    }
   }))
+  if (droppedReasoning.count > 0) {
+    console.warn(
+      `codex-plugin-dsh: dropped ${droppedReasoning.count} same-provider reasoning block(s) while rebuilding Codex history`,
+    )
+  }
   return items.flat()
 }
 
@@ -197,17 +284,30 @@ export async function responseItems(
  * @returns Work required to construct the matching App Server thread.
  */
 export async function prepareCodexHistory(
-  messages: readonly Message[],
+  messages: readonly RequestMessage[],
   provider: string,
   resolveImageUrl: CodexImageUrlResolver,
   ignoreCheckpoint = false,
+  allowReasoningLoss = false,
 ): Promise<PreparedCodexHistory> {
-  const checkpoint = ignoreCheckpoint ? undefined : latestCheckpoint(messages, provider)
+  const checkpoint = ignoreCheckpoint ? undefined : latestCheckpoint(messages, provider, allowReasoningLoss)
   const pending = checkpoint === undefined ? messages : messages.slice(checkpoint.index + 1)
   let inputStart = pending.length
-  while (inputStart > 0 && isCurrentTurnInput(pending[inputStart - 1] as Message)) inputStart -= 1
+  while (inputStart > 0) {
+    const message = pending[inputStart - 1]
+    if (message === undefined) break
+    if (message.role === 'developer') {
+      inputStart -= 1
+      continue
+    }
+    if (isCurrentTurnInput(message)) {
+      inputStart -= 1
+      continue
+    }
+    break
+  }
   const historical = pending.slice(0, inputStart)
-  const current = pending.slice(inputStart)
+  const current = pending.slice(inputStart).filter(message => message.role === 'user')
   if (current.length === 0) {
     throw new Error('codex-plugin-dsh: the current Codex turn has no user input')
   }
@@ -227,7 +327,7 @@ export async function prepareCodexHistory(
   }
   return {
     ...checkpoint === undefined ? {} : { checkpoint: checkpoint.state },
-    injectItems: await responseItems(historical, resolveImageUrl),
+    injectItems: await responseItems(historical, resolveImageUrl, { provider, allowReasoningLoss }),
     turnInput,
   }
 }

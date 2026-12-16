@@ -50,10 +50,16 @@ const dshSkillTool: ToolSchema = {
 
 const config: AdapterConfig = {
   executable: 'codex',
+  contextWindow: 922_000,
+  contextWindows: {},
   env: {},
   modelCacheMs: 0,
   catalogTimeoutMs: 20_000,
   turnTimeoutMs: 5 * 60_000,
+  idleTimeoutMs: 30 * 60_000,
+  requestTimeoutMs: 60_000,
+  settleTimeoutMs: 15_000,
+  allowReasoningLoss: false,
   disposeGraceMs: 3_000,
   stderrMaxBytes: 16_384,
   modelPageSize: 100,

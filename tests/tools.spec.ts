@@ -1,5 +1,5 @@
 import { AttachmentId, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import { CallId, createToolResultMessage, createUserMessage, type ToolSchema } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, createToolResultMessage, createUserMessage, type ToolSchema } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it } from 'vitest'
 import {
   codexDynamicToolCall,
@@ -67,7 +67,7 @@ describe('Codex dynamic DSH tools', () => {
   })
 
   it('returns DSH text and image tool output to the pending App Server call', async () => {
-    const callId = CallId('call-1')
+    const callId = ToolCallId('call-1')
     const image: ImageAttachmentRef = {
       attachmentId: AttachmentId('image-1'),
       mediaType: 'image/png',
@@ -84,7 +84,7 @@ describe('Codex dynamic DSH tools', () => {
       isError: false,
     })
     const context = createUserMessage({
-      source: { kind: 'plugin', plugin: 'test' },
+      source: { kind: 'user' },
       content: [{ type: 'text', text: 'next-step context' }, { type: 'image', attachment: image }],
     })
     await expect(codexDynamicToolResult([message, context], callId, async attachment => (
@@ -105,7 +105,7 @@ describe('Codex dynamic DSH tools', () => {
   })
 
   it('preserves DSH tool failure and rejects missing correlation', async () => {
-    const callId = CallId('call-error')
+    const callId = ToolCallId('call-error')
     const message = createToolResultMessage({
       callId,
       content: [{ type: 'text', text: 'failed' }],

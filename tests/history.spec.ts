@@ -3,8 +3,9 @@ import {
   type ImageAttachmentRef,
 } from '@deepseek-ai/dsh-attachment'
 import {
-  CallId,
+  ToolCallId,
   createAssistantMessage,
+  createToolResultMessage,
   createUserMessage,
   type Message,
 } from '@deepseek-ai/dsh-llm'
@@ -88,7 +89,7 @@ describe('prepareCodexHistory', () => {
   })
 
   it('imports intervening completed text and tool history', async () => {
-    const foreignCall = CallId('call-1')
+    const foreignCall = ToolCallId('call-1')
     const foreign = createAssistantMessage({
       content: [
         { type: 'text', text: 'checking' },
@@ -96,13 +97,10 @@ describe('prepareCodexHistory', () => {
       ],
       source: { provider: 'deepseek', model: 'deepseek-chat' },
     })
-    const result = createUserMessage({
-      source: { kind: 'tool', callId: foreignCall },
-      content: [{
-        type: 'tool-result',
-        toolCallId: foreignCall,
-        content: [{ type: 'text', text: 'contents' }],
-      }],
+    const result = createToolResultMessage({
+      callId: foreignCall,
+      content: [{ type: 'text', text: 'contents' }],
+      isError: false,
     })
     const prepared = await prepareCodexHistory(
       [user('read a'), foreign, result, user('continue')],
@@ -135,18 +133,15 @@ describe('prepareCodexHistory', () => {
       content: [{ type: 'text', text: 'prior answer' }],
       source: { provider, model: 'gpt-test', replayState: state },
     })
-    const callId = CallId('call-pending')
+    const callId = ToolCallId('call-pending')
     const call = createAssistantMessage({
       content: [{ type: 'tool-call', id: callId, name: 'echo', arguments: '{"text":"x"}' }],
       source: { provider, model: 'gpt-test' },
     })
-    const result = createUserMessage({
-      source: { kind: 'tool', callId },
-      content: [{
-        type: 'tool-result',
-        toolCallId: callId,
-        content: [{ type: 'text', text: 'x' }],
-      }],
+    const result = createToolResultMessage({
+      callId,
+      content: [{ type: 'text', text: 'x' }],
+      isError: false,
     })
     await expect(prepareCodexHistory(
       [user('old'), completed, call, result, user('next')],
@@ -193,7 +188,7 @@ describe('prepareCodexHistory', () => {
   })
 
   it('imports historical user and tool-result images as inline Responses items', async () => {
-    const callId = CallId('call-image')
+    const callId = ToolCallId('call-image')
     const historicalImage = createUserMessage({
       content: [{ type: 'image', attachment: imageRef }],
       source: { kind: 'user' },
@@ -202,13 +197,10 @@ describe('prepareCodexHistory', () => {
       content: [{ type: 'tool-call', id: callId, name: 'inspect_image', arguments: '{}' }],
       source: { provider: 'deepseek', model: 'deepseek-chat' },
     })
-    const result = createUserMessage({
-      source: { kind: 'tool', callId },
-      content: [{
-        type: 'tool-result',
-        toolCallId: callId,
-        content: [{ type: 'text', text: 'result' }, { type: 'image', attachment: imageRef }],
-      }],
+    const result = createToolResultMessage({
+      callId,
+      content: [{ type: 'text', text: 'result' }, { type: 'image', attachment: imageRef }],
+      isError: false,
     })
     const prepared = await prepareCodexHistory(
       [historicalImage, call, result, user('continue')],
@@ -245,6 +237,70 @@ describe('prepareCodexHistory', () => {
       source: { provider: 'deepseek', model: 'deepseek-reasoner' },
     })
     await expect(responseItems([foreign], resolveImageUrl)).rejects.toThrow('reasoning history cannot be imported')
+  })
+
+  it('can drop same-provider reasoning while rebuilding history', async () => {
+    const assistant = createAssistantMessage({
+      content: [{ type: 'reasoning', text: 'private chain' }, { type: 'text', text: 'answer' }],
+      source: { provider, model: 'gpt-test' },
+    })
+    await expect(responseItems([assistant], resolveImageUrl, {
+      provider,
+      allowReasoningLoss: true,
+    })).resolves.toEqual([{
+      type: 'message',
+      role: 'assistant',
+      status: 'completed',
+      content: [{ type: 'output_text', text: 'answer', annotations: [] }],
+    }])
+  })
+
+  it('still requires opt-in for same-provider reasoning', async () => {
+    const assistant = createAssistantMessage({
+      content: [{ type: 'reasoning', text: 'private chain' }],
+      source: { provider, model: 'gpt-test' },
+    })
+    await expect(responseItems([assistant], resolveImageUrl, { provider }))
+      .rejects.toThrow('historical reasoning cannot be imported')
+  })
+
+  it('still rejects foreign reasoning even when reasoning loss is allowed', async () => {
+    const foreign = createAssistantMessage({
+      content: [{ type: 'reasoning', text: 'private chain' }],
+      source: { provider: 'deepseek', model: 'deepseek-reasoner' },
+    })
+    await expect(responseItems([foreign], resolveImageUrl, {
+      provider,
+      allowReasoningLoss: true,
+    })).rejects.toThrow("another provider's reasoning history")
+  })
+
+  it('rebuilds a no-checkpoint turn by dropping same-provider reasoning when opted in', async () => {
+    const assistant = createAssistantMessage({
+      content: [{ type: 'reasoning', text: 'private chain' }, { type: 'text', text: 'answer' }],
+      source: { provider, model: 'gpt-test' },
+    })
+    const prepared = await prepareCodexHistory(
+      [user('first'), assistant, user('next')],
+      provider,
+      resolveImageUrl,
+      false,
+      true,
+    )
+    expect(prepared.injectItems).toEqual([
+      {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: 'first' }],
+      },
+      {
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'answer', annotations: [] }],
+      },
+    ])
+    expect(prepared.turnInput).toEqual([{ type: 'text', text: 'next', text_elements: [] }])
   })
 
   it('fails when an older Codex response cannot identify its App Server thread', async () => {

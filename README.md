@@ -143,35 +143,46 @@ Windows 批处理 shim 启动已有单元测试，首个版本发布前仍需在
   config:
     executable: codex
     env: {}
-    modelCacheMs: 30000
-    catalogTimeoutMs: 10000
-    turnTimeoutMs: 600000
+    contextWindow: 922000
+    modelCacheMs: 300000
+    catalogTimeoutMs: 30000
+    # 可选硬上限；0 表示不设总时长上限
+    turnTimeoutMs: 0
+    # 无 App Server 进展时中止；DSH 工具执行期间暂停
+    idleTimeoutMs: 1800000
+    requestTimeoutMs: 60000
+    settleTimeoutMs: 15000
+    # 重建历史时允许丢弃同 provider 的历史 reasoning（会告警）
+    allowReasoningLoss: false
     disposeGraceMs: 3000
     stderrMaxBytes: 16384
     modelPageSize: 100
 ```
 
-`executable` 由 DSH 在 subprocess provider 的执行环境中解析，因此如果未来使用远程或沙箱 subprocess provider，Codex 也必须安装在同一个执行环境中。`env` 是显式子进程环境覆盖，不要把凭证写进已提交的 profile。
+`executable` 由 DSH 在 subprocess provider 的执行环境中解析，因此如果未来使用远程或沙箱 subprocess provider，Codex 也必须安装在同一个执行环境中。`env` 是显式子进程环境覆盖，不要把凭证写进已提交的 profile。`turnTimeoutMs` 是可选的总硬上限，默认 0（不限制）；正常长 turn 不应再被固定的总时长截断。`idleTimeoutMs` 只在 App Server 长时间无进展时触发，DSH 执行工具期间暂停；`requestTimeoutMs` 约束初始化、fork、注入和 turn/start 等 setup 请求；`settleTimeoutMs` 是关闭时等待 App Server turn 进入 terminal 的时间。
 
 ## 运行行为
 
 - DSH Agent Loop 不会固定调用某个 HTTP API。它使用当前会话选中的 provider／model 调用 DSH LLM service；选择 Codex 后，请求路由到本插件，再通过 stdio 交给本地 Codex App Server。DSH 默认模型只影响尚未显式选择模型的新会话，不是 Codex 路由的第二个上游。
-- DSH 会照常完成系统提示和工具组装。插件只接收本次请求的 `options.tools`，不会再次枚举全局工具，因此 preset、scope、allow／deny 和 code mode 的结果不会被绕过或重复。
+- DSH 会照常完成系统提示和工具组装。插件只接收本次请求的 `options.tools`，不会再次枚举全局工具，因此 preset、scope、allow／deny 和 code mode 的结果不会被绕过或重复。DSH 以 system 消息提供的系统提示会被提升为 Codex `baseInstructions`，并从普通历史中移除，避免模型同时受 Codex 自带 base prompt 和 DSH system prompt 两套指令牵引。
+- Codex 的 assistant 文本阶段中，`commentary`、`partial_answer` 和 `final_answer` 都作为可见的 DSH text 输出；`commentary` 不再被误放进 reasoning（thinking）块。
+- 模型目录刷新失败（例如远端 Codex 的 `workspace routing discovery` 瞬时超时）时，插件会保留并使用上一次成功的目录，并在短时间后退避重试；活动 turn 不因一次鉴权/路由刷新失败而中断。
+- 隔离配置关闭 `code_mode_host`、`computer_use`、`browser_use`、shell/unified exec、multi-agent、plugins、apps、MCP 及 collaboration tools。Codex 0.177.4 仍可能暴露 `functions.exec`、`wait`、`request_user_input_async`、`send_message_to_user_async` 和 `clock.sleep` 等编排壳；它们不是 DSH 工具，模型可能会用 `exec` 批量调用嵌套的 DSH 动态工具，实际副作用、权限和日志仍回到 DSH。
 - App Server 请求 `dsh` namespace 中的动态工具时，插件先返回普通 DSH `tool-call`。DSH Agent Loop 负责权限、调度、执行和 `tool/call`／`tool/result` 日志；下一步 Provider 调用再把结果送回仍在运行的同一个 App Server turn。插件不会自己再执行一遍工具。
 - DSH 工具产生的图片结果会作为动态工具图片输出返回给 Codex；`additionalContexts` 会通过 `turn/steer` 进入同一个 turn，而不是被错误拼进工具结果。
-- App Server thread 保留动态工具目录。同一目录的后续回合直接从 checkpoint fork，不重复发送；目录变化时会创建新 thread 并从 DSH 持久消息重建可导入历史。
-- DSH 会话的工作区会成为 App Server thread 的工作目录，但 App Server 固定使用只读 sandbox 和 `never` approval。Codex 自带 shell、文件修改、Web、MCP、Apps、Plugins、view-image 和 multi-agent 能力会被关闭或拒绝；这些动作只能走 DSH 工具生态。
+- App Server thread 保留动态工具目录。同一目录的后续回合直接从最新 checkpoint fork，不重复发送；每个 assistant step（包括以 tool-calls 结束的 step）都会写 replay state。turn 被中断或超时时，插件会先 interrupt 并等待 App Server turn 进入 terminal 再关闭，下一回合可以从被中断的 turn fork 继续；目录变化时会创建新 thread 并从 DSH 持久消息重建可导入历史。
+- DSH 会话的工作区会成为 App Server thread 的工作目录，但 App Server 固定使用只读 sandbox 和 `never` approval。Codex 自带 shell、文件修改、Web、MCP、Apps、Plugins、view-image、multi-agent 及 collaboration 能力会被关闭或拒绝；`functions.exec` 等编排壳仍可能出现，但 DSH 动态工具的执行、权限和日志仍由 DSH 控制，其他副作用工具走 DSH 工具生态。
 - Codex 原生 imagegen 是有意保留的例外，它由 App Server 直接完成，不进入 DSH 工具循环。
 - DSH 图片附件会先由 attachment service 校验，再以内联 data URL 传给 App Server；不依赖双方共享本地文件路径。
 - App Server 完成的图片生成结果会保存为 DSH 图片附件，并作为 assistant 图片显示在原有对话中。能否调用图片生成工具取决于当前 Codex 账户、模型和 App Server 能力，不要求在 DSH 中另配 OpenAI API Key。
-- 成功回合会把 App Server thread、turn 和工具目录签名写入 DSH 模型 replay state；后续回合从这个精确 checkpoint 分叉。
+- 每个 assistant step 会把 App Server thread、turn 和工具目录签名写入 DSH 模型 replay state；后续回合从这个精确 checkpoint 分叉。若 checkpoint 恢复失败且 `allowReasoningLoss` 为 true，插件会告警并重建新 thread（忽略同 provider 的历史 reasoning）；否则仍要求新建会话。
 - 会话从其他 DSH provider 切换到 Codex 时，已完成的文本、用户图片和工具历史会通过 App Server `thread/inject_items` 方法导入。
 - App Server 进程由 DSH subprocess service 管理；一个进程可以跨越同一 DSH turn 的多个工具 step，回合、会话或插件生命周期结束时会按进程树终止。
 
 ## 已知限制
 
 - 尚未实现 DSH 交互问题桥接，因此 App Server 的 `item/tool/requestUserInput` 会明确失败。
-- 其他 provider 产生的 reasoning block 或 assistant 图片无法导入 App Server；工具目录变化而必须重建 thread 时，已有 Codex reasoning／assistant 图片也无法无损导入。插件会明确失败并要求新建会话，而不是静默丢弃。
+- 其他 provider 产生的 reasoning block 或 assistant 图片无法导入 App Server；工具目录变化而必须重建 thread 时，同 provider 的历史 reasoning 也无法无损导入。默认行为是明确失败并要求新建会话；将 `allowReasoningLoss` 设为 true 时，插件会告警并忽略同 provider 的历史 reasoning 来重建 thread，会话可继续，但会丢失这部分历史思维内容。
 - App Server 无法兑现的配置字段（`temperature`、`maxTokens`、`stop`）会被拒绝，不会被静默忽略。
 
 所有权和协议细节见 [docs/architecture.md](docs/architecture.md)。
